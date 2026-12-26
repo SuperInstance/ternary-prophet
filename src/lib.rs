@@ -546,14 +546,14 @@ impl AccuracyTracker {
 
     /// Current accuracy (0.0 to 1.0).
     pub fn accuracy(&self) -> Option<f64> {
-        (self.total > 0).then(|| self.correct as f64 / self.total as f64)
+        (self.total > 0).then_some(self.correct as f64 / self.total as f64)
     }
 
     /// Accuracy within the last n predictions.
     pub fn recent_accuracy(&self, n: usize) -> Option<f64> {
         let recent = &self.history[self.history.len().saturating_sub(n)..];
         let correct = recent.iter().filter(|(p, a)| p == a).count();
-        (!recent.is_empty()).then(|| correct as f64 / recent.len() as f64)
+        (!recent.is_empty()).then_some(correct as f64 / recent.len() as f64)
     }
 
     /// Confusion matrix: predicted vs actual counts.
