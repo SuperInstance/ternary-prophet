@@ -6,8 +6,6 @@
 //! trend detection, seasonality analysis, ensemble forecasting, accuracy
 //! tracking, and model evolution.
 
-use std::collections::HashMap;
-
 /// A ternary value: Negative (-1), Zero (0), or Positive (+1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Ternary {
@@ -84,7 +82,7 @@ impl Prediction {
 // ─── TrendDetector ───────────────────────────────────────────────────
 
 /// Identifies trends in ternary data.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Trend {
     /// Values trending toward +1.
     Rising,
@@ -94,12 +92,6 @@ pub enum Trend {
     Stable,
     /// No clear trend.
     Flat,
-}
-
-impl PartialEq for Trend {
-    fn eq(&self, other: &Self) -> bool {
-        std::mem::discriminant(self) == std::mem::discriminant(other)
-    }
 }
 
 /// Detects trends in ternary state sequences.
@@ -236,10 +228,12 @@ impl Seasonality {
         min_period: usize,
         max_period: usize,
     ) -> Option<SeasonalPattern> {
-        if data.len() < min_period * 2 {
+        let min_period = min_period.max(1);
+        if data.len() < min_period.saturating_mul(2) {
             return None;
         }
-
+        // Only the newest values: the search is quadratic.
+        let data = &data[data.len().saturating_sub(MAX_PERIOD_DATA)..];
         let values: Vec<f64> = data.iter().map(|t| t.value() as f64).collect();
         let n = values.len();
         let mean = values.iter().sum::<f64>() / n as f64;
@@ -256,11 +250,11 @@ impl Seasonality {
         for period in min_period..=max_period.min(n / 2) {
             let corr: f64 = centered
                 .iter()
-                .enumerate()
-                .take(n - period)
-                .map(|(i, &v)| v * centered[i + period])
+                .zip(&centered[period..])
+                .map(|(a, b)| a * b)
                 .sum::<f64>()
                 / variance;
+
             if corr > best_corr {
                 best_corr = corr;
                 best_period = period;
@@ -271,8 +265,10 @@ impl Seasonality {
             return None;
         }
 
-        // Extract the pattern
-        let pattern: Vec<Ternary> = data[..best_period].to_vec();
+        // The last full cycle, rotated so that index `data.len() % period`
+        // is the next value.
+        let mut pattern = data[n - best_period..].to_vec();
+        pattern.rotate_right((n - best_period) % best_period);
         Some(SeasonalPattern {
             period: best_period,
             pattern,
@@ -281,13 +277,76 @@ impl Seasonality {
     }
 
     /// Forecast n steps ahead using a detected seasonal pattern.
-    pub fn forecast(pattern: &SeasonalPattern, steps_ahead: usize, data_len: usize) -> Ternary {
-        let idx = (data_len + steps_ahead - 1) % pattern.period;
-        pattern.pattern[idx]
+    pub fn forecast(
+        pattern: &SeasonalPattern,
+        steps_ahead: usize,
+        data_len: usize,
+    ) -> Option<Ternary> {
+        let period = pattern.period;
+        if period == 0 || steps_ahead == 0 {
+            return None;
+        }
+        let idx = (data_len % period + (steps_ahead - 1) % period) % period;
+        pattern.pattern.get(idx).copied()
     }
 }
 
 // ─── Prophet ─────────────────────────────────────────────────────────
+
+/// Values used to fit the line and to look for a season.
+const MAX_PERIOD_DATA: usize = 256;
+
+/// Most past forecasts checked for the confidence.
+const BACKTEST: usize = 50;
+
+fn window(data: &[Ternary]) -> &[Ternary] {
+    &data[data.len().saturating_sub(MAX_PERIOD_DATA)..]
+}
+
+/// The value `horizon` steps after the end of `data` (not empty): the season if
+/// a strong one is found, otherwise a straight line fitted by least squares
+/// with each step into the past weighted by `recency`.
+fn point_forecast(data: &[Ternary], horizon: usize, recency: f64) -> Ternary {
+    let data = window(data);
+    let n = data.len();
+    let last = data[n - 1];
+    if n >= 6 {
+        if let Some(season) = Seasonality::detect_period(data, 2, n / 2) {
+            if season.strength > 0.5 {
+                if let Some(value) = Seasonality::forecast(&season, horizon, n) {
+                    return value;
+                }
+            }
+        }
+    }
+
+    // x is the distance from the newest value, so the newest is x = 0.
+    let (mut sw, mut sx, mut sy, mut sxy, mut sxx) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    let mut weight = 1.0;
+    for (age, t) in data.iter().rev().enumerate() {
+        let x = -(age as f64);
+        let y = f64::from(t.value());
+        sw += weight;
+        sx += weight * x;
+        sy += weight * y;
+        sxy += weight * x * y;
+        sxx += weight * x * x;
+        weight *= recency;
+    }
+    let denom = sw * sxx - sx * sx;
+    if denom <= 1e-12 {
+        return last;
+    }
+    let slope = (sw * sxy - sx * sy) / denom;
+    let value = (sy - slope * sx) / sw + slope * horizon as f64;
+    if value > 0.33 {
+        Ternary::Positive
+    } else if value < -0.33 {
+        Ternary::Negative
+    } else {
+        Ternary::Zero
+    }
+}
 
 /// The main forecasting engine for ternary state sequences.
 #[derive(Debug, Clone)]
@@ -303,6 +362,9 @@ pub struct Prophet {
 }
 
 impl Prophet {
+    /// `recency` in 0.0–1.0 is the weight of each step into the past when the
+    /// trend line is fitted: 1.0 treats all values alike, smaller values follow
+    /// recent ones. NaN gives predictions with confidence 0.
     pub fn new(confidence_decay: f64) -> Self {
         Prophet {
             data: Vec::new(),
@@ -324,103 +386,43 @@ impl Prophet {
             let detector = TrendDetector::new(10);
             self.trend = Some(detector.detect(&self.data));
         }
-        if self.data.len() >= 6 {
-            self.seasonality = Seasonality::detect_period(&self.data, 2, self.data.len() / 2);
-        }
+        let window = window(&self.data);
+        self.seasonality = if window.len() >= 6 {
+            Seasonality::detect_period(window, 2, window.len() / 2)
+        } else {
+            None
+        };
     }
 
     /// Generate a prediction for n steps ahead.
     pub fn predict(&self, horizon: usize) -> Prediction {
-        if self.data.is_empty() {
-            return Prediction::narrow(Ternary::Zero, 0.5, horizon);
+        if self.data.is_empty() || horizon == 0 || self.confidence_decay.is_nan() {
+            return Prediction::wide(Ternary::Zero, 0.0, horizon);
         }
-
-        // Trend-based prediction
-        let trend_pred = self.predict_from_trend(horizon);
-        // Seasonality-based prediction
-        let seasonal_pred = self
-            .seasonality
-            .as_ref()
-            .map(|s| Seasonality::forecast(s, horizon, self.data.len()));
-
-        // Combine: prefer seasonal if strong, else use trend
-        let (predicted, confidence) = if let Some(sp) = seasonal_pred {
-            if let Some(ref s) = self.seasonality {
-                if s.strength > 0.5 {
-                    (sp, s.strength * self.confidence_decay.powi(horizon as i32))
-                } else {
-                    (trend_pred.0, trend_pred.1)
-                }
-            } else {
-                (trend_pred.0, trend_pred.1)
-            }
+        let predicted = point_forecast(&self.data, horizon, self.confidence_decay);
+        let confidence = self.hit_rate(horizon);
+        if confidence > 0.7 {
+            Prediction::narrow(predicted, confidence, horizon)
         } else {
-            trend_pred
-        };
-
-        // Compute confidence interval
-        let (lower, upper) = if confidence > 0.7 {
-            (predicted, predicted)
-        } else if confidence > 0.4 {
-            (
-                Ternary::from_value(predicted.value().min(0) - 1).unwrap_or(Ternary::Negative),
-                Ternary::from_value(predicted.value().max(0) + 1).unwrap_or(Ternary::Positive),
-            )
-        } else {
-            (Ternary::Negative, Ternary::Positive)
-        };
-
-        Prediction {
-            predicted,
-            confidence: confidence.max(0.0).min(1.0),
-            lower_bound: lower,
-            upper_bound: upper,
-            horizon,
+            Prediction::wide(predicted, confidence, horizon)
         }
     }
 
-    fn predict_from_trend(&self, horizon: usize) -> (Ternary, f64) {
-        if self.data.len() < 2 {
-            return (*self.data.last().unwrap_or(&Ternary::Zero), 0.5);
+    /// Forecast recent values from the data before them, `horizon` steps
+    /// ahead, and return the smoothed share that were right:
+    /// `(hits + 1) / (trials + 3)`. With no trials this is one third.
+    fn hit_rate(&self, horizon: usize) -> f64 {
+        let n = self.data.len();
+        let (mut hits, mut trials) = (0u32, 0u32);
+        // `end` is the length of the history used for one trial.
+        let last = n.saturating_sub(horizon);
+        let first = last.saturating_sub(BACKTEST - 1).max(3);
+        for end in first..=last {
+            let got = point_forecast(&self.data[..end], horizon, self.confidence_decay);
+            hits += u32::from(got == self.data[end + horizon - 1]);
+            trials += 1;
         }
-
-        // Simple linear extrapolation
-        let n = self.data.len() as f64;
-        let mut sum_x = 0.0f64;
-        let mut sum_y = 0.0f64;
-        let mut sum_xy = 0.0f64;
-        let mut sum_xx = 0.0f64;
-
-        for (i, t) in self.data.iter().enumerate() {
-            let x = i as f64;
-            let y = t.value() as f64;
-            sum_x += x;
-            sum_y += y;
-            sum_xy += x * y;
-            sum_xx += x * x;
-        }
-
-        let denom = n * sum_xx - sum_x * sum_x;
-        if denom.abs() < f64::EPSILON {
-            return (*self.data.last().unwrap(), 0.5);
-        }
-
-        let slope = (n * sum_xy - sum_x * sum_y) / denom;
-        let intercept = (sum_y - slope * sum_x) / n;
-        let predicted_val = intercept + slope * (self.data.len() + horizon - 1) as f64;
-
-        let predicted = if predicted_val > 0.33 {
-            Ternary::Positive
-        } else if predicted_val < -0.33 {
-            Ternary::Negative
-        } else {
-            Ternary::Zero
-        };
-
-        // Confidence decays with distance
-        let confidence = 0.8 * self.confidence_decay.powi(horizon as i32);
-
-        (predicted, confidence)
+        f64::from(hits + 1) / f64::from(trials + 3)
     }
 
     /// Get the current data length.
@@ -457,48 +459,43 @@ impl ProphetEnsemble {
     }
 
     /// Add a prophet with a weight.
-    pub fn add_prophet(&mut self, prophet: Prophet, weight: f64) {
+    pub fn add_prophet(&mut self, prophet: Prophet, weight: f64) -> Result<(), &'static str> {
+        if !(weight.is_finite() && weight >= 0.0) {
+            return Err("weight must be finite and not negative");
+        }
         self.prophets.push(prophet);
         self.weights.push(weight);
+        Ok(())
     }
 
     /// Generate an ensemble prediction.
     pub fn predict(&self, horizon: usize) -> Prediction {
-        if self.prophets.is_empty() {
-            return Prediction::narrow(Ternary::Zero, 0.0, horizon);
+        // Scaled by the largest weight, so that the sum cannot overflow.
+        let top = self.weights.iter().fold(0.0_f64, |a, &b| a.max(b));
+        let total: f64 = self.weights.iter().map(|w| w / top).sum();
+        if top <= 0.0 {
+            return Prediction::wide(Ternary::Zero, 0.0, horizon);
         }
 
-        let total_weight: f64 = self.weights.iter().sum();
-        if total_weight < f64::EPSILON {
-            return Prediction::narrow(Ternary::Zero, 0.0, horizon);
-        }
-
-        // Weighted vote for predicted value
-        let mut scores: HashMap<i8, f64> = HashMap::new();
-        let mut weighted_confidence = 0.0;
-
-        for (prophet, &weight) in self.prophets.iter().zip(self.weights.iter()) {
+        // Weight and weighted confidence behind -1, 0 and +1.
+        let mut votes = [0.0; 3];
+        let mut support = [0.0; 3];
+        for (prophet, &weight) in self.prophets.iter().zip(&self.weights) {
             let pred = prophet.predict(horizon);
-            let w = weight / total_weight;
-            *scores.entry(pred.predicted.value()).or_default() += w;
-            weighted_confidence += pred.confidence * w;
+            let share = weight / top / total;
+            let slot = (pred.predicted.value() + 1) as usize;
+            votes[slot] += share;
+            support[slot] += share * pred.confidence;
         }
 
-        let best_value = scores
-            .iter()
-            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(&v, _)| v)
-            .unwrap_or(0);
+        // A tie for first place goes to Zero.
+        let best = votes.iter().fold(0.0_f64, |a, &b| a.max(b));
+        let leaders: Vec<usize> = (0..3).filter(|&i| votes[i] >= best - 1e-12).collect();
+        let slot = if leaders.len() == 1 { leaders[0] } else { 1 };
+        let predicted = Ternary::from_value(slot as i8 - 1).unwrap_or(Ternary::Zero);
 
-        let predicted = Ternary::from_value(best_value).unwrap_or(Ternary::Zero);
-
-        Prediction {
-            predicted,
-            confidence: weighted_confidence,
-            lower_bound: Ternary::Negative,
-            upper_bound: Ternary::Positive,
-            horizon,
-        }
+        // Prophets that voted otherwise add nothing to the confidence.
+        Prediction::wide(predicted, support[slot], horizon)
     }
 
     /// Number of prophets in the ensemble.
@@ -548,22 +545,15 @@ impl AccuracyTracker {
     }
 
     /// Current accuracy (0.0 to 1.0).
-    pub fn accuracy(&self) -> f64 {
-        if self.total == 0 {
-            return 0.0;
-        }
-        self.correct as f64 / self.total as f64
+    pub fn accuracy(&self) -> Option<f64> {
+        (self.total > 0).then(|| self.correct as f64 / self.total as f64)
     }
 
     /// Accuracy within the last n predictions.
-    pub fn recent_accuracy(&self, n: usize) -> f64 {
-        let start = self.total.saturating_sub(n);
-        let recent = &self.history[start..];
-        if recent.is_empty() {
-            return 0.0;
-        }
+    pub fn recent_accuracy(&self, n: usize) -> Option<f64> {
+        let recent = &self.history[self.history.len().saturating_sub(n)..];
         let correct = recent.iter().filter(|(p, a)| p == a).count();
-        correct as f64 / recent.len() as f64
+        (!recent.is_empty()).then(|| correct as f64 / recent.len() as f64)
     }
 
     /// Confusion matrix: predicted vs actual counts.
@@ -591,6 +581,9 @@ impl Default for AccuracyTracker {
 
 // ─── ProphetEvolver ──────────────────────────────────────────────────
 
+/// Most candidates an evolver holds.
+pub const MAX_POPULATION: usize = 1000;
+
 /// Evolves better forecasting models by tuning parameters.
 #[derive(Debug, Clone)]
 pub struct ProphetEvolver {
@@ -606,6 +599,7 @@ pub struct ProphetEvolver {
 
 impl ProphetEvolver {
     pub fn new(population_size: usize) -> Self {
+        let population_size = population_size.min(MAX_POPULATION);
         let mut population = Vec::new();
         for _ in 0..population_size {
             let decay = 0.5 + 0.5 * (population.len() as f64 / population_size as f64);
@@ -620,47 +614,32 @@ impl ProphetEvolver {
     }
 
     /// Evaluate a prophet's fitness on training data.
-    pub fn evaluate(&mut self, data: &[Ternary], test_split: f64) -> f64 {
-        if data.len() < 4 {
-            return 0.0;
+    pub fn evaluate(&mut self, data: &[Ternary], test_split: f64) -> Option<f64> {
+        if !(test_split > 0.0 && test_split < 1.0) || self.population.is_empty() {
+            return None;
         }
+        let split = ((data.len() as f64) * (1.0 - test_split)) as usize;
+        if split < 3 || split >= data.len() {
+            return None;
+        }
+        // At most the newest 500 test points.
+        let first = split.max(data.len().saturating_sub(500));
 
-        let split_idx = ((data.len() as f64) * (1.0 - test_split)) as usize;
-        let train = &data[..split_idx];
-        let test = &data[split_idx..];
-
-        let mut best_fitness = 0.0f64;
-        let mut best_decay = self.best_decay;
-
+        let mut best: Option<(f64, f64)> = None;
         for (decay, fitness) in &mut self.population {
-            let mut prophet = Prophet::new(*decay);
-            prophet.observe(train);
-
-            let mut correct = 0usize;
-            for (i, &actual) in test.iter().enumerate() {
-                let pred = prophet.predict(1);
-                if pred.predicted == actual {
-                    correct += 1;
-                }
-                prophet.observe(&[actual]);
-            }
-
-            let accuracy = if test.is_empty() {
-                0.0
-            } else {
-                correct as f64 / test.len() as f64
-            };
-            *fitness = accuracy;
-
-            if accuracy > best_fitness {
-                best_fitness = accuracy;
-                best_decay = *decay;
+            let correct = (first..data.len())
+                .filter(|&i| point_forecast(&data[..i], 1, *decay) == data[i])
+                .count();
+            *fitness = correct as f64 / (data.len() - first) as f64;
+            if best.is_none_or(|(_, f)| *fitness > f) {
+                best = Some((*decay, *fitness));
             }
         }
 
-        self.best_fitness = best_fitness;
-        self.best_decay = best_decay;
-        best_fitness
+        let (decay, fitness) = best?;
+        self.best_decay = decay;
+        self.best_fitness = fitness;
+        Some(fitness)
     }
 
     /// Evolve one generation: mutate and select.
@@ -670,7 +649,10 @@ impl ProphetEvolver {
             .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
         // Keep top half, mutate copies
-        let keep = self.population.len() / 2;
+        if self.population.is_empty() {
+            return;
+        }
+        let keep = (self.population.len() / 2).max(1);
         let top: Vec<(f64, f64)> = self.population[..keep].to_vec();
 
         for i in keep..self.population.len() {
@@ -833,9 +815,15 @@ mod tests {
             pattern: vec![Ternary::Positive, Ternary::Zero, Ternary::Negative],
             strength: 0.8,
         };
-        assert_eq!(Seasonality::forecast(&pattern, 1, 3), Ternary::Positive); // idx=(3+1-1)%3=0
-        assert_eq!(Seasonality::forecast(&pattern, 2, 3), Ternary::Zero); // idx=(3+2-1)%3=1
-        assert_eq!(Seasonality::forecast(&pattern, 3, 3), Ternary::Negative); // idx=(3+3-1)%3=2
+        assert_eq!(
+            Seasonality::forecast(&pattern, 1, 3),
+            Some(Ternary::Positive)
+        ); // idx=(3+1-1)%3=0
+        assert_eq!(Seasonality::forecast(&pattern, 2, 3), Some(Ternary::Zero)); // idx=(3+2-1)%3=1
+        assert_eq!(
+            Seasonality::forecast(&pattern, 3, 3),
+            Some(Ternary::Negative)
+        ); // idx=(3+3-1)%3=2
     }
 
     #[test]
@@ -892,8 +880,8 @@ mod tests {
         let mut p2 = Prophet::new(0.7);
         p2.observe(&[Ternary::Negative, Ternary::Zero, Ternary::Positive]);
 
-        ensemble.add_prophet(p1, 1.0);
-        ensemble.add_prophet(p2, 0.5);
+        ensemble.add_prophet(p1, 1.0).unwrap();
+        ensemble.add_prophet(p2, 0.5).unwrap();
 
         let pred = ensemble.predict(1);
         assert_eq!(pred.horizon, 1);
@@ -914,7 +902,7 @@ mod tests {
         tracker.record(Ternary::Positive, Ternary::Positive);
         tracker.record(Ternary::Negative, Ternary::Positive);
         tracker.record(Ternary::Zero, Ternary::Zero);
-        assert!((tracker.accuracy() - 0.6667).abs() < 0.01);
+        assert!((tracker.accuracy().unwrap() - 0.6667).abs() < 0.01);
     }
 
     #[test]
@@ -922,7 +910,7 @@ mod tests {
         let mut tracker = AccuracyTracker::new();
         tracker.record(Ternary::Positive, Ternary::Positive);
         tracker.record(Ternary::Positive, Ternary::Positive);
-        assert!((tracker.accuracy() - 1.0).abs() < f64::EPSILON);
+        assert!((tracker.accuracy().unwrap() - 1.0).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -930,7 +918,7 @@ mod tests {
         let mut tracker = AccuracyTracker::new();
         tracker.record(Ternary::Positive, Ternary::Negative); // miss
         tracker.record(Ternary::Positive, Ternary::Positive); // hit
-        assert!((tracker.recent_accuracy(1) - 1.0).abs() < f64::EPSILON);
+        assert!((tracker.recent_accuracy(1).unwrap() - 1.0).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -957,7 +945,7 @@ mod tests {
             Ternary::Zero,
             Ternary::Positive,
         ];
-        let fitness = evolver.evaluate(&data, 0.3);
+        let fitness = evolver.evaluate(&data, 0.3).unwrap();
         assert!(fitness >= 0.0);
         assert!(evolver.best_decay() > 0.0);
     }
@@ -976,7 +964,7 @@ mod tests {
             Ternary::Zero,
             Ternary::Positive,
         ];
-        evolver.evaluate(&data, 0.3);
+        evolver.evaluate(&data, 0.3).unwrap();
         evolver.evolve();
         assert_eq!(evolver.generations(), 1);
         let prophet = evolver.best_prophet();
@@ -987,7 +975,11 @@ mod tests {
     fn test_ensemble_len() {
         let mut ensemble = ProphetEnsemble::new();
         assert_eq!(ensemble.len(), 0);
-        ensemble.add_prophet(Prophet::new(0.9), 1.0);
+        ensemble.add_prophet(Prophet::new(0.9), 1.0).unwrap();
         assert_eq!(ensemble.len(), 1);
     }
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
