@@ -14,7 +14,7 @@ Ternary systems change over time, and if you can't predict where they're heading
 - **TrendDetector**: Fits linear regression over a sliding window to identify trend direction and strength.
 - **SeasonalPattern**: A detected repeating cycle with period, pattern, and strength (from autocorrelation).
 - **Seasonality**: Detects cyclic patterns using autocorrelation at candidate periods.
-- **Prophet**: The main forecasting engine combining trend and seasonality with confidence decay over horizon.
+- **Prophet**: The main forecasting engine combining trend and seasonality, with a confidence measured on past data.
 - **ProphetEnsemble**: Combines multiple prophets with weighted voting for robust predictions.
 - **AccuracyTracker**: Records predictions vs actuals, computes accuracy, recent accuracy, and confusion matrices.
 - **ProphetEvolver**: Evolves prophet parameters (confidence decay) using selection and mutation.
@@ -24,13 +24,13 @@ Ternary systems change over time, and if you can't predict where they're heading
 ```toml
 # Cargo.toml
 [dependencies]
-ternary-prophet = "0.1"
+ternary-prophet = "0.2"
 ```
 
 ```rust
 use ternary_prophet::*;
 
-// Create a prophet with confidence decay
+// Create a prophet; 0.9 weights each older value a little less
 let mut prophet = Prophet::new(0.9);
 
 // Feed historical data
@@ -50,7 +50,7 @@ println!("Interval: {:?} to {:?}", pred.lower_bound, pred.upper_bound);
 // Track accuracy
 let mut tracker = AccuracyTracker::new();
 tracker.record(pred.predicted, Ternary::Positive);
-println!("Accuracy: {:.1}%", tracker.accuracy() * 100.0);
+println!("Accuracy: {:.1}%", tracker.accuracy().unwrap() * 100.0);
 ```
 
 ## API Overview
@@ -70,22 +70,22 @@ println!("Accuracy: {:.1}%", tracker.accuracy() * 100.0);
 
 **Trend detection** fits ordinary least squares linear regression to the ternary values (treated as -1, 0, +1) over a sliding window. The slope determines the trend: > 0.2 = Rising, < -0.2 = Falling, near-zero with low variance = Stable, otherwise Flat. Strength is the absolute slope clamped to [0, 1].
 
-**Seasonality detection** uses autocorrelation: for each candidate period p, it computes the correlation between the sequence and its p-shifted version. The period with the highest correlation above 0.3 is selected. The pattern is simply the first period-length segment of the data.
+**Seasonality detection** uses autocorrelation: for each candidate period p, it computes the correlation between the sequence and its p-shifted version. The period with the highest correlation above 0.3 is selected. The pattern is the last full cycle. Only the newest 256 values are used.
 
-**Prophet** combines both: if a strong seasonal pattern is detected (strength > 0.5), it uses the seasonal forecast; otherwise it extrapolates from the linear trend. Confidence decays exponentially with the prediction horizon using the configurable decay parameter.
+**Prophet** combines both: if a strong seasonal pattern is detected (strength > 0.5), it uses the seasonal forecast; otherwise it extrapolates from the linear trend. The line is fitted by least squares with each step into the past weighted by the `Prophet::new` parameter. Confidence is `(hits + 1) / (trials + 3)` over up to 50 recent forecasts made at the same horizon from the data before them; it is a track record, not a probability guarantee. The interval is the single predicted value above 0.7 and all three values otherwise.
 
-**ProphetEnsemble** runs multiple prophets and takes a weighted vote on the predicted ternary value. The combined confidence is the weighted average of individual confidences.
+**ProphetEnsemble** runs multiple prophets and takes a weighted vote on the predicted ternary value. The combined confidence is the weighted confidence of the prophets that voted for the result.
 
-**ProphetEvolver** maintains a population of confidence-decay values, evaluates each on a train/test split of historical data, keeps the top half, and mutates copies for the next generation.
+**ProphetEvolver** maintains a population of recency weights, evaluates each on a train/test split of historical data, keeps the top half, and mutates copies for the next generation.
 
 ## Known Limitations
 
 - Linear regression for trend detection assumes monotonic change; it cannot capture inflection points.
 - Autocorrelation-based seasonality requires at least 2 full cycles in the data to detect a pattern.
-- Confidence intervals widen quickly with horizon — beyond ~5 steps, predictions are essentially unbounded.
+- The interval is coarse: one value or all three.
 - The evolver's mutation strategy is simple (jitter around parents); it may not escape local optima.
 - No support for exogenous variables or multi-variate forecasting.
-- All data must fit in memory; no streaming or windowed training.
+- All observed data is kept in memory, though only the newest 256 values are fitted.
 - The ensemble uses simple weighted voting; more sophisticated combination methods (e.g., Bayesian model averaging) are not available.
 
 ## Use Cases
