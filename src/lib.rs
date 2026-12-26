@@ -207,7 +207,10 @@ fn compute_variance(data: &[Ternary]) -> f64 {
     }
     let n = data.len() as f64;
     let mean = data.iter().map(|t| t.value() as f64).sum::<f64>() / n;
-    data.iter().map(|t| (t.value() as f64 - mean).powi(2)).sum::<f64>() / n
+    data.iter()
+        .map(|t| (t.value() as f64 - mean).powi(2))
+        .sum::<f64>()
+        / n
 }
 
 // ─── Seasonality ─────────────────────────────────────────────────────
@@ -228,7 +231,11 @@ pub struct Seasonality;
 
 impl Seasonality {
     /// Detect the dominant period using autocorrelation.
-    pub fn detect_period(data: &[Ternary], min_period: usize, max_period: usize) -> Option<SeasonalPattern> {
+    pub fn detect_period(
+        data: &[Ternary],
+        min_period: usize,
+        max_period: usize,
+    ) -> Option<SeasonalPattern> {
         if data.len() < min_period * 2 {
             return None;
         }
@@ -247,7 +254,9 @@ impl Seasonality {
         let mut best_corr = 0.0f64;
 
         for period in min_period..=max_period.min(n / 2) {
-            let corr: f64 = centered.iter().enumerate()
+            let corr: f64 = centered
+                .iter()
+                .enumerate()
                 .take(n - period)
                 .map(|(i, &v)| v * centered[i + period])
                 .sum::<f64>()
@@ -329,7 +338,9 @@ impl Prophet {
         // Trend-based prediction
         let trend_pred = self.predict_from_trend(horizon);
         // Seasonality-based prediction
-        let seasonal_pred = self.seasonality.as_ref()
+        let seasonal_pred = self
+            .seasonality
+            .as_ref()
             .map(|s| Seasonality::forecast(s, horizon, self.data.len()));
 
         // Combine: prefer seasonal if strong, else use trend
@@ -351,8 +362,10 @@ impl Prophet {
         let (lower, upper) = if confidence > 0.7 {
             (predicted, predicted)
         } else if confidence > 0.4 {
-            (Ternary::from_value(predicted.value().min(0) - 1).unwrap_or(Ternary::Negative),
-             Ternary::from_value(predicted.value().max(0) + 1).unwrap_or(Ternary::Positive))
+            (
+                Ternary::from_value(predicted.value().min(0) - 1).unwrap_or(Ternary::Negative),
+                Ternary::from_value(predicted.value().max(0) + 1).unwrap_or(Ternary::Positive),
+            )
         } else {
             (Ternary::Negative, Ternary::Positive)
         };
@@ -471,7 +484,8 @@ impl ProphetEnsemble {
             weighted_confidence += pred.confidence * w;
         }
 
-        let best_value = scores.iter()
+        let best_value = scores
+            .iter()
             .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(&v, _)| v)
             .unwrap_or(0);
@@ -631,7 +645,11 @@ impl ProphetEvolver {
                 prophet.observe(&[actual]);
             }
 
-            let accuracy = if test.is_empty() { 0.0 } else { correct as f64 / test.len() as f64 };
+            let accuracy = if test.is_empty() {
+                0.0
+            } else {
+                correct as f64 / test.len() as f64
+            };
             *fitness = accuracy;
 
             if accuracy > best_fitness {
@@ -648,7 +666,8 @@ impl ProphetEvolver {
     /// Evolve one generation: mutate and select.
     pub fn evolve(&mut self) {
         // Sort by fitness descending
-        self.population.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        self.population
+            .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
         // Keep top half, mutate copies
         let keep = self.population.len() / 2;
@@ -658,7 +677,8 @@ impl ProphetEvolver {
             let parent_idx = i % top.len();
             let parent_decay = top[parent_idx].0;
             // Gaussian-ish mutation
-            let mutation = (self.generations as f64 * 0.01 + 0.05) * ((i as f64 * 7.3 + 1.5) % 1.0 - 0.5);
+            let mutation =
+                (self.generations as f64 * 0.01 + 0.05) * ((i as f64 * 7.3 + 1.5) % 1.0 - 0.5);
             let new_decay = (parent_decay + mutation).clamp(0.1, 0.99);
             self.population[i] = (new_decay, 0.0);
         }
@@ -711,21 +731,39 @@ mod tests {
     #[test]
     fn test_trend_detector_rising() {
         let detector = TrendDetector::new(10);
-        let data = vec![Ternary::Negative, Ternary::Negative, Ternary::Zero, Ternary::Zero, Ternary::Positive];
+        let data = vec![
+            Ternary::Negative,
+            Ternary::Negative,
+            Ternary::Zero,
+            Ternary::Zero,
+            Ternary::Positive,
+        ];
         assert_eq!(detector.detect(&data), Trend::Rising);
     }
 
     #[test]
     fn test_trend_detector_falling() {
         let detector = TrendDetector::new(10);
-        let data = vec![Ternary::Positive, Ternary::Positive, Ternary::Zero, Ternary::Zero, Ternary::Negative];
+        let data = vec![
+            Ternary::Positive,
+            Ternary::Positive,
+            Ternary::Zero,
+            Ternary::Zero,
+            Ternary::Negative,
+        ];
         assert_eq!(detector.detect(&data), Trend::Falling);
     }
 
     #[test]
     fn test_trend_detector_stable() {
         let detector = TrendDetector::new(10);
-        let data = vec![Ternary::Zero, Ternary::Zero, Ternary::Zero, Ternary::Zero, Ternary::Zero];
+        let data = vec![
+            Ternary::Zero,
+            Ternary::Zero,
+            Ternary::Zero,
+            Ternary::Zero,
+            Ternary::Zero,
+        ];
         assert_eq!(detector.detect(&data), Trend::Stable);
     }
 
@@ -738,17 +776,35 @@ mod tests {
     #[test]
     fn test_trend_strength() {
         let detector = TrendDetector::new(10);
-        let rising = vec![Ternary::Negative, Ternary::Negative, Ternary::Zero, Ternary::Zero, Ternary::Positive];
-        let flat = vec![Ternary::Zero, Ternary::Zero, Ternary::Zero, Ternary::Zero, Ternary::Zero];
+        let rising = vec![
+            Ternary::Negative,
+            Ternary::Negative,
+            Ternary::Zero,
+            Ternary::Zero,
+            Ternary::Positive,
+        ];
+        let flat = vec![
+            Ternary::Zero,
+            Ternary::Zero,
+            Ternary::Zero,
+            Ternary::Zero,
+            Ternary::Zero,
+        ];
         assert!(detector.strength(&rising) > detector.strength(&flat));
     }
 
     #[test]
     fn test_seasonality_detect() {
         let data = vec![
-            Ternary::Positive, Ternary::Zero, Ternary::Negative,
-            Ternary::Positive, Ternary::Zero, Ternary::Negative,
-            Ternary::Positive, Ternary::Zero, Ternary::Negative,
+            Ternary::Positive,
+            Ternary::Zero,
+            Ternary::Negative,
+            Ternary::Positive,
+            Ternary::Zero,
+            Ternary::Negative,
+            Ternary::Positive,
+            Ternary::Zero,
+            Ternary::Negative,
         ];
         let pattern = Seasonality::detect_period(&data, 2, 4);
         assert!(pattern.is_some());
@@ -759,7 +815,12 @@ mod tests {
 
     #[test]
     fn test_seasonality_no_pattern() {
-        let data = vec![Ternary::Positive, Ternary::Negative, Ternary::Zero, Ternary::Positive];
+        let data = vec![
+            Ternary::Positive,
+            Ternary::Negative,
+            Ternary::Zero,
+            Ternary::Positive,
+        ];
         let pattern = Seasonality::detect_period(&data, 2, 4);
         // Too short for reliable detection
         assert!(pattern.is_none() || pattern.unwrap().strength < 0.5);
@@ -796,7 +857,13 @@ mod tests {
     #[test]
     fn test_prophet_trend_detected() {
         let mut prophet = Prophet::new(0.9);
-        prophet.observe(&[Ternary::Negative, Ternary::Negative, Ternary::Zero, Ternary::Zero, Ternary::Positive]);
+        prophet.observe(&[
+            Ternary::Negative,
+            Ternary::Negative,
+            Ternary::Zero,
+            Ternary::Zero,
+            Ternary::Positive,
+        ]);
         assert!(prophet.trend().is_some());
     }
 
@@ -804,9 +871,14 @@ mod tests {
     fn test_prophet_seasonality_detected() {
         let mut prophet = Prophet::new(0.9);
         let data = vec![
-            Ternary::Positive, Ternary::Zero, Ternary::Negative,
-            Ternary::Positive, Ternary::Zero, Ternary::Negative,
-            Ternary::Positive, Ternary::Zero,
+            Ternary::Positive,
+            Ternary::Zero,
+            Ternary::Negative,
+            Ternary::Positive,
+            Ternary::Zero,
+            Ternary::Negative,
+            Ternary::Positive,
+            Ternary::Zero,
         ];
         prophet.observe(&data);
         assert!(prophet.seasonality().is_some());
@@ -874,9 +946,17 @@ mod tests {
     #[test]
     fn test_evolver() {
         let mut evolver = ProphetEvolver::new(5);
-        let data = vec![Ternary::Negative, Ternary::Zero, Ternary::Positive,
-                        Ternary::Negative, Ternary::Zero, Ternary::Positive,
-                        Ternary::Negative, Ternary::Zero, Ternary::Positive];
+        let data = vec![
+            Ternary::Negative,
+            Ternary::Zero,
+            Ternary::Positive,
+            Ternary::Negative,
+            Ternary::Zero,
+            Ternary::Positive,
+            Ternary::Negative,
+            Ternary::Zero,
+            Ternary::Positive,
+        ];
         let fitness = evolver.evaluate(&data, 0.3);
         assert!(fitness >= 0.0);
         assert!(evolver.best_decay() > 0.0);
@@ -885,9 +965,17 @@ mod tests {
     #[test]
     fn test_evolver_evolve() {
         let mut evolver = ProphetEvolver::new(6);
-        let data = vec![Ternary::Negative, Ternary::Zero, Ternary::Positive,
-                        Ternary::Negative, Ternary::Zero, Ternary::Positive,
-                        Ternary::Negative, Ternary::Zero, Ternary::Positive];
+        let data = vec![
+            Ternary::Negative,
+            Ternary::Zero,
+            Ternary::Positive,
+            Ternary::Negative,
+            Ternary::Zero,
+            Ternary::Positive,
+            Ternary::Negative,
+            Ternary::Zero,
+            Ternary::Positive,
+        ];
         evolver.evaluate(&data, 0.3);
         evolver.evolve();
         assert_eq!(evolver.generations(), 1);
